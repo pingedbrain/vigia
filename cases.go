@@ -423,7 +423,7 @@ func Story(c Case, signals []Signal, around []Around) (subject, body string) {
 	made := distinct(slices.DeleteFunc(slices.Clone(signals), Signal.Routine), func(s Signal) []string { return s.Made })
 	used := distinct(slices.DeleteFunc(slices.Clone(signals), Signal.Routine), func(s Signal) []string { return s.Keys })
 	actions := 0
-	for _, key := range append(slices.Clone(used), made...) {
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(slices.Concat(used, made)))) {
 		if keyID.MatchString(key) && actions < 10 {
 			actions++
 			owner := ""

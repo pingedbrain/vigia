@@ -324,7 +324,8 @@ WHERE event_source = 'sts.amazonaws.com' AND ok
 
 var ipFormat = regexp.MustCompile(`^[0-9a-fA-F.:]{3,45}$`)
 
-// AroundQuery is everything else that some keys and addresses did, with a rule or without one.
+// AroundQuery is everything that some keys and addresses did, with a rule or without one. What changed something
+// goes before what only read.
 func AroundQuery(table string, days, keys, ips []string) (string, error) {
 	v, err := view("cloudtrail", table, days)
 	if err != nil {
@@ -347,5 +348,5 @@ SELECT event_source || ':' || event_name AS action, count(DISTINCT event_id) AS 
        count(DISTINCT CASE WHEN NOT ok THEN event_id END) AS failed, count(DISTINCT actor) AS actors
 FROM cloudtrail
 WHERE ` + in("user_identity.access_key_id", keys, keyFormat) + " OR " + in("source_ip_address", ips, ipFormat) + `
-GROUP BY 1 ORDER BY 2 DESC LIMIT 60`, nil
+GROUP BY 1 ORDER BY bool_or(NOT coalesce(read_only, false)) DESC, 2 DESC LIMIT 60`, nil
 }

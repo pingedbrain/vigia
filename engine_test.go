@@ -224,7 +224,7 @@ func TestARoleIsFollowedToWhoeverAskedForIt(t *testing.T) {
 	const one, two = "ASIA1111111111111111", "ASIA2222222222222222"
 	e, f := setup(rule("a", "high", "persistence"), rule("b", "high", "impact"))
 	f.found = []Row{found("a", "arn:aws:iam::111111111111:user/ana", "", "2026-12-29 09:00:00", "keys", `["AKIA0000000000000000"]`),
-		found("b", "arn:aws:iam::222222222222:role/far", "", "2026-12-30 10:00:00", "keys", `["`+two+`"]`)}
+		found("b", "arn:aws:iam::222222222222:role/far", "", "2026-12-30 10:00:00", "keys", `["`+two+`"]`, "made", `["AKIA0000000000000000"]`)}
 	f.issued = []Row{
 		// The other account only knows that somebody from the first one asked.
 		{"issued": two, "actor": "account 1", "event": "AssumeRole", "event_id": "e0", "time": "2026-12-30 09:30:00"},
@@ -233,6 +233,9 @@ func TestARoleIsFollowedToWhoeverAskedForIt(t *testing.T) {
 	run(t, e)
 	if got := open(f); len(got) != 1 || len(f.told) != 1 {
 		t.Fatal(got)
+	}
+	if strings.Count(f.told[0], "Turn off the key") != 1 {
+		t.Error("the same key twice")
 	}
 	for _, want := range []string{"AssumeRole by role/near (event e2); AssumeRole by user/ana (event e1)", "Turn off the key AKIA0000000000000000",
 		"--user-name ana", "Revoke the sessions of role/far"} {
