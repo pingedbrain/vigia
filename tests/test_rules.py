@@ -76,16 +76,19 @@ FROM (VALUES {values}) t(j)"""
 
 
 def trino(statements):
-    """Runs the statements and returns the rows of each one."""
+    """Runs the statements and returns the rows of each one, and what went wrong."""
     script = "".join(f"SELECT {i} AS mark;\n{s};\n" for i, s in enumerate(statements))
     r = subprocess.run(["docker", "exec", "-i", NAME, "sh", "-c", "cat > /tmp/q.sql && trino --catalog memory --schema default "
                         "--output-format JSON --ignore-errors -f /tmp/q.sql"], input=script, text=True, capture_output=True)
-    out = []
+    out = [[] for _ in statements]
+    at = 0
     for line in r.stdout.splitlines():
         row = json.loads(line)
-        out.append([]) if "mark" in row else out[-1].append(row)
-    return out, "\n".join(x for x in r.stderr.splitlines() if x.strip() and "WARNING" not in x and "org.jline" not in x
-                          and not x.endswith((" row", " rows")))
+        if "mark" in row:
+            at = row["mark"]
+        else:
+            out[at].append(row)
+    return out, "\n".join(x for x in r.stderr.splitlines() if not x.endswith((" row", " rows")))
 
 
 def main():
@@ -108,21 +111,21 @@ def main():
                    check=True, capture_output=True)
     try:
         for _ in range(60):
-            if trino(["SELECT 1"])[0]:
+            if trino(["SELECT 1"])[0][0]:
                 break
             time.sleep(2)
         out, err = trino(setup + queries)
     finally:
         subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
-    failed = bool(err)
-    if err:
-        print(err)
+    failed = " failed: " in err
     for rule, got in zip(rules, out[len(setup):]):
         column, want = EXPECTED.get(rule) or events.expected(rule)
         found = [row[column] for row in got]
         ok = sorted(found) == sorted(want)
         failed |= not ok
         print("ok  " if ok else "FAIL", rule, len(got), "" if ok else f"found {found}, not {want}")
+    if failed:
+        print(err)
     sys.exit(failed)
 
 
