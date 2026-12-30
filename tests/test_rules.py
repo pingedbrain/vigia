@@ -18,10 +18,10 @@ CLOUDTRAIL = list(events.CASES)
 
 # source -> (columns, rows). Only the columns that the rules use.
 TABLES = {
-    "guardduty": ("id, event_time, type, title, account_id, aws_region, severity", [
-        f"('bad', timestamp '{NOON}', 'T', 'old title', '1', 'r', 5e0)",
-        f"('bad', timestamp '{NOON}' + interval '1' hour, 'T', 'new title', '1', 'r', 8e0)",
-        f"('mild', timestamp '{NOON}', 'T', 't', '1', 'r', 5e0)"]),
+    "guardduty": ("id, event_time, type, title, account_id, aws_region, severity, resource, service", [
+        f"('bad', timestamp '{NOON}', 'T', 'old title', '1', 'r', 5e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')",
+        f"('bad', timestamp '{NOON}' + interval '1' hour, 'T', 'new title', '1', 'r', 8e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')",
+        f"('mild', timestamp '{NOON}', 'T', 't', '1', 'r', 5e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')"]),
     "dns": ("event_time, instance_id, srcaddr, account_id, vpc_id, query_name, rcode, firewall_rule_action", [
         f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",
         f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",
@@ -38,6 +38,7 @@ TABLES = {
 # rule -> (column, what it must return)
 EXPECTED = {
     "guardduty-finding": ("title", ["new title"]),
+    "guardduty-minor": ("id", ["mild"]),
     "dns-firewall-match": ("machine", ["i-blocked"]),
     "dns-unknown-names": ("machine", ["i-loud"]),
     "s3-anonymous-write": ("bucket", ["open"]),
@@ -49,8 +50,14 @@ def scalar(path):
 
 
 def cloudtrail(rows):
+    """In pieces: Trino takes a million characters per query."""
+    selects = [select(rows[i:i + 500]) for i in range(0, len(rows), 500)]
+    return ["CREATE TABLE cloudtrail AS " + selects[0], *("INSERT INTO cloudtrail " + s for s in selects[1:])]
+
+
+def select(rows):
     values = ",\n".join("(json '" + json.dumps(r).replace("'", "''") + "')" for r in rows)
-    return f"""CREATE TABLE cloudtrail AS SELECT {scalar('eventID')} AS event_id,
+    return f"""SELECT {scalar('eventID')} AS event_id,
   cast(from_iso8601_timestamp({scalar('eventTime')}) AT TIME ZONE 'UTC' AS timestamp(6)) AS event_time,
   {scalar('eventSource')} AS event_source, {scalar('eventName')} AS event_name, {scalar('awsRegion')} AS aws_region,
   {scalar('sourceIPAddress')} AS source_ip_address, {scalar('errorCode')} AS error_code, {scalar('eventType')} AS event_type,
@@ -58,9 +65,10 @@ def cloudtrail(rows):
   json_format(nullif(json_extract(j, '$.requestParameters'), json 'null')) AS request_parameters,
   json_format(nullif(json_extract(j, '$.responseElements'), json 'null')) AS response_elements,
   json_format(json_extract(j, '$.additionalEventData')) AS additional_event_data,
+  'agent' AS user_agent,
   cast(row({scalar('userIdentity.type')}, {scalar('userIdentity.principalId')}, {scalar('userIdentity.arn')},
-    {scalar('userIdentity.invokedBy')}, row(row({scalar('userIdentity.sessionContext.sessionIssuer.arn')})))
-    AS row(type varchar, principal_id varchar, arn varchar, invoked_by varchar,
+    {scalar('userIdentity.accessKeyId')}, {scalar('userIdentity.userName')}, {scalar('userIdentity.invokedBy')}, row(row({scalar('userIdentity.sessionContext.sessionIssuer.arn')})))
+    AS row(type varchar, principal_id varchar, arn varchar, access_key_id varchar, user_name varchar, invoked_by varchar,
            session_context row(session_issuer row(arn varchar)))) AS user_identity
 FROM (VALUES {values}) t(j)"""
 
@@ -79,15 +87,16 @@ def trino(statements):
 
 def main():
     listed = subprocess.run(["go", "run", ".", "rules"], check=True, capture_output=True, text=True).stdout
-    rules = {line.split()[0]: line.split()[2] for line in listed.splitlines()}
+    rules = {line.split()[0]: line.split()[3] for line in listed.splitlines()}
     assert set(rules) == set(CLOUDTRAIL) | set(EXPECTED), "a rule without a test"
     day = DAY.strftime("%Y-%m-%d")
+    subprocess.run(["go", "build", "-o", "/tmp/vigia-under-test", "."], check=True)
     queries = []
     for rule, source in rules.items():
-        got = subprocess.run(["go", "run", ".", "test", "--print", "--table", f"default.{source}", "--from", day, "--to", day, rule],
+        got = subprocess.run(["/tmp/vigia-under-test", "test", "--print", "--table", f"default.{source}", "--from", day, "--to", day, rule],
                              check=True, capture_output=True, text=True)
         queries.append(got.stdout)
-    setup = [cloudtrail(events.records(DAY.replace(hour=12, minute=0, second=0)))]
+    setup = cloudtrail(list(events.records(DAY.replace(hour=12, minute=0, second=0))))
     for name, (columns, rows) in TABLES.items():
         setup.append(f"CREATE TABLE {name} AS SELECT * FROM (VALUES {', '.join(rows)}) t({columns})")
 

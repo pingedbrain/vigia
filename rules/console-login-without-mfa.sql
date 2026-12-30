@@ -1,12 +1,8 @@
 -- title: Console login without MFA
 -- severity: high
+-- tactic: initial-access
 -- source: cloudtrail
--- runbook: Turn on MFA for this user. Federated and SSO logins are left out: their MFA happens at the identity provider and CloudTrail cannot see it.
-SELECT DISTINCT event_id, cast(event_time AS varchar) AS time, event_name,
-       coalesce(user_identity.arn, '-') AS arn,
-       coalesce(recipient_account_id, '-') AS account, coalesce(aws_region, '-') AS region,
-       coalesce(source_ip_address, '-') AS source_ip
-FROM cloudtrail
+-- runbook: Turn on MFA for this user. Federated logins are left out: their MFA happens at the identity provider and CloudTrail cannot see it.
 WHERE event_name = 'ConsoleLogin'
   AND user_identity.type IN ('IAMUser', 'Root')
   AND json_extract_scalar(response_elements, '$.ConsoleLogin') = 'Success'

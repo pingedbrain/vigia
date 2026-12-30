@@ -1,14 +1,8 @@
--- title: CloudTrail trail stopped or changed
+-- title: CloudTrail trail stopped or deleted
 -- severity: critical
+-- tactic: defense-evasion
 -- source: cloudtrail
--- runbook: Check who did it and why. If it was not planned, start the trail again: from this moment floe may stop receiving logs.
-SELECT DISTINCT event_id, cast(event_time AS varchar) AS time, event_name,
-       coalesce(user_identity.arn, '-') AS arn,
-       coalesce(recipient_account_id, '-') AS account, coalesce(aws_region, '-') AS region,
-       coalesce(source_ip_address, '-') AS source_ip,
-       coalesce(json_extract_scalar(request_parameters, '$.name'),
-                json_extract_scalar(request_parameters, '$.trailName'), '-') AS target
-FROM cloudtrail
+-- runbook: Start the trail again. From this moment floe may stop receiving logs, so look at what was happening just before.
 WHERE event_source = 'cloudtrail.amazonaws.com'
-  AND event_name IN ('StopLogging', 'DeleteTrail', 'UpdateTrail', 'PutEventSelectors')
-  AND error_code IS NULL
+  AND event_name IN ('StopLogging', 'DeleteTrail', 'DeleteEventDataStore', 'StopEventDataStoreIngestion')
+  AND ok

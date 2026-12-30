@@ -54,3 +54,14 @@ run "your_own_rules_are_uploaded" {
     error_message = "Every .sql file of rules_dir goes to the bucket."
   }
 }
+
+run "what_is_muted_reaches_the_function" {
+  command = plan
+  variables {
+    mute = [{ rule = "*", identity = "arn:aws:iam::*:role/ci" }, { rule = "user-created", identity = "arn:aws:iam::1:user/ana" }]
+  }
+  assert {
+    condition     = aws_lambda_function.this.environment[0].variables.VIGIA_MUTE == "*@arn:aws:iam::*:role/ci\nuser-created@arn:aws:iam::1:user/ana"
+    error_message = "One rule@identity per line."
+  }
+}

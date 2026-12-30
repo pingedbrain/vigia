@@ -1,13 +1,16 @@
-// Command vigia runs detection rules, written in SQL, over the tables that floe keeps in Iceberg, and tells
-// each finding once.
+// Command vigia looks for attacks in the tables that floe keeps in Iceberg. Its rules, written in SQL, give
+// signals; it follows each identity to where it came from, puts the signals of one attack together, and tells
+// the whole story once.
 package main
 
 import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,9 +24,18 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 )
 
-const usage = `vigia rules                                 list the rules
-vigia test [flags] <rule or file.sql>       run one rule over past days and print what it finds; tells nobody
-    --table database.table  --from 2027-01-01  --to 2027-01-31  --workgroup name  --print (the query, without running it)
+const usage = `vigia rules
+    list the rules
+
+vigia hunt --tables cloudtrail=database.table[,dns=database.table] [--from 2027-01-01] [--to 2027-01-31] [--workgroup name] [--all]
+    look for cases in past days and print them. It saves nothing and tells nobody. --all: the ones with few points too
+
+vigia test --table database.table [--from 2027-01-01] [--to 2027-01-31] [--workgroup name] [--print] <rule or file.sql>
+    run one rule over past days and print its signals. --print: the query, without running it
+
+vigia cases --state table                   list the cases of an installed vigia
+vigia case  --state table <id>              the story of one
+vigia close --state table <id> "why"        its signals do not count any more
 
 `
 
@@ -36,6 +48,10 @@ func main() {
 		err = list()
 	case len(os.Args) > 1 && os.Args[1] == "test":
 		err = test(os.Args[2:])
+	case len(os.Args) > 1 && os.Args[1] == "hunt":
+		err = hunt(os.Args[2:])
+	case len(os.Args) > 1 && slices.Contains([]string{"cases", "case", "close"}, os.Args[1]):
+		err = installed(os.Args[1], os.Args[2:])
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -102,19 +118,37 @@ func handle(ctx context.Context) error {
 	if rules, err = Choose(rules, own, disabled); err != nil {
 		return err
 	}
+	mutes, err := ParseMutes(os.Getenv("VIGIA_MUTE"))
+	if err != nil {
+		return err
+	}
+	bucket, now := s3.NewFromConfig(cfg), time.Now().UTC()
 	engine := Engine{
-		Rules: rules, Tables: tables, Lookback: 7, Now: time.Now,
+		Rules: rules, Mutes: mutes, Tables: tables, From: now.AddDate(0, 0, -7), To: now, Now: time.Now,
 		Querier:  Athena{Client: athena.NewFromConfig(cfg), Workgroup: os.Getenv("VIGIA_WORKGROUP")},
-		Store:    Dynamo{Client: dynamodb.NewFromConfig(cfg), Table: os.Getenv("VIGIA_STATE_TABLE")},
+		Store:    State{Client: dynamodb.NewFromConfig(cfg), Table: os.Getenv("VIGIA_STATE_TABLE"), S3: bucket, Bucket: os.Getenv("VIGIA_BUCKET")},
 		Notifier: SNS{Client: sns.NewFromConfig(cfg), Topic: os.Getenv("VIGIA_TOPIC_ARN")},
 	}
 	return engine.Run(ctx)
 }
 
+// ParseMutes reads "rule@identity" pairs, one per line: "access-key-created@arn:aws:iam::*:role/terraform".
+func ParseMutes(text string) ([]Mute, error) {
+	var mutes []Mute
+	for _, line := range strings.Fields(text) {
+		rule, actor, ok := strings.Cut(line, "@")
+		if _, err := path.Match(actor, ""); !ok || rule == "" || actor == "" || err != nil {
+			return nil, fmt.Errorf("mute %q must be rule@identity", line)
+		}
+		mutes = append(mutes, Mute{rule, actor})
+	}
+	return mutes, nil
+}
+
 func list() error {
 	rules, err := LoadRules(builtin, "rules")
 	for _, r := range rules {
-		fmt.Printf("%-28s %-9s %-11s %s\n", r.ID, r.Severity, r.Source, r.Title)
+		fmt.Printf("%-30s %-9s %-21s %-11s %s\n", r.ID, r.Severity, r.Tactic, r.Source, r.Title)
 	}
 	return err
 }
@@ -143,7 +177,12 @@ func test(args []string) error {
 	if err != nil {
 		return err
 	}
-	sql, err := rule.Query(name, days)
+	var sql string
+	if rule.IsCondition() {
+		sql, err = ConditionsQuery([]Rule{rule}, name, days)
+	} else {
+		sql, err = rule.Query(name, days)
+	}
 	if err != nil {
 		return err
 	}
@@ -161,15 +200,192 @@ func test(args []string) error {
 		return err
 	}
 	for _, row := range rows {
-		if _, err := rule.FindingID(row); err != nil {
+		s, err := NewSignal(rule, row)
+		if err != nil {
 			return err
 		}
-		for _, name := range slices.Sorted(maps.Keys(row)) {
-			fmt.Printf("%s=%q ", name, row[name])
-		}
-		fmt.Println()
+		fmt.Printf("%s  ×%d  %s  %s  %s  %s\n", s.Time.Format(time.DateTime), s.Count, short(s.Actor), clean(s.IP), some(s.Actions, 5, clean), some(s.Targets, 5, clean))
 	}
-	fmt.Printf("%d findings\n", len(rows))
+	fmt.Printf("%d signals\n", len(rows))
+	return nil
+}
+
+// Printer writes the stories instead of sending them.
+type Printer struct{ told int }
+
+func (p *Printer) Notify(_ context.Context, _ Case, _, body string) error {
+	p.told++
+	fmt.Println(strings.Repeat("=", 100) + "\n" + body)
+	return nil
+}
+
+func hunt(args []string) error {
+	flags := flag.NewFlagSet("hunt", flag.ExitOnError)
+	now := time.Now().UTC()
+	tablesText := flags.String("tables", "", "tables to read, as source=database.table, with commas")
+	workgroup := flags.String("workgroup", "primary", "Athena workgroup")
+	fromText := flags.String("from", now.AddDate(0, 0, -7).Format(time.DateOnly), "first UTC day")
+	toText := flags.String("to", now.Format(time.DateOnly), "last UTC day")
+	all := flags.Bool("all", false, "print the cases with few points too")
+	flags.Parse(args)
+	tables, err := ParseTables(*tablesText)
+	if err != nil {
+		return err
+	}
+	from, err := time.Parse(time.DateOnly, *fromText)
+	if err != nil {
+		return err
+	}
+	to, err := time.Parse(time.DateOnly, *toText)
+	if err != nil {
+		return err
+	}
+	if to.Before(from) || to.Sub(from) > caseDays*24*time.Hour {
+		return fmt.Errorf("--from %s --to %s must be between 1 and %d days", *fromText, *toText, caseDays+1)
+	}
+	rules, err := LoadRules(builtin, "rules")
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return err
+	}
+	slog.SetLogLoggerLevel(slog.LevelWarn)
+	store, printer := &Memory{}, &Printer{}
+	engine := Engine{Rules: rules, Tables: tables, From: from, To: to.Add(24*time.Hour - time.Second), Now: time.Now,
+		Querier: Athena{Client: athena.NewFromConfig(cfg), Workgroup: *workgroup}, Store: store, Notifier: printer}
+	if err := engine.Run(ctx); err != nil {
+		return err
+	}
+	if *all {
+		for _, c := range store.cases {
+			if c.ToldAt.IsZero() {
+				_, body := Story(c, store.of(c), nil)
+				printer.Notify(ctx, c, "", body)
+			}
+		}
+	}
+	fmt.Printf("%d signals, %d groups, %d cases with %d points or more\n", len(store.signals), len(store.cases), count100(store.cases), tellAt)
+	return nil
+}
+
+func count100(cases map[string]Case) (n int) {
+	for _, c := range cases {
+		if c.Score >= tellAt {
+			n++
+		}
+	}
+	return n
+}
+
+// Memory is a store for one run.
+type Memory struct {
+	checked map[string]Checked
+	seen    Seen
+	signals map[string]Signal
+	cases   map[string]Case
+}
+
+func (m *Memory) Checked(_ context.Context, name string) (Checked, error) {
+	return m.checked[name], nil
+}
+func (m *Memory) SaveChecked(_ context.Context, name string, c Checked) error {
+	if m.checked == nil {
+		m.checked = map[string]Checked{}
+	}
+	m.checked[name] = c
+	return nil
+}
+func (m *Memory) Seen(context.Context) (*Seen, error)       { return &m.seen, nil }
+func (m *Memory) SaveSeen(_ context.Context, s *Seen) error { m.seen = *s; return nil }
+func (m *Memory) Signals(_ context.Context, first, last time.Time) ([]Signal, error) {
+	var signals []Signal
+	for _, id := range slices.Sorted(maps.Keys(m.signals)) {
+		if s := m.signals[id]; !s.Time.Before(first.Truncate(24*time.Hour)) && !s.Time.After(last) {
+			signals = append(signals, s)
+		}
+	}
+	return signals, nil
+}
+func (m *Memory) SaveSignals(_ context.Context, signals []Signal) error {
+	if m.signals == nil {
+		m.signals = map[string]Signal{}
+	}
+	for _, s := range signals {
+		m.signals[s.ID] = s
+	}
+	return nil
+}
+func (m *Memory) Cases(context.Context) ([]Case, error) {
+	return slices.Collect(maps.Values(m.cases)), nil
+}
+func (m *Memory) SaveCase(_ context.Context, c Case) error {
+	if m.cases == nil {
+		m.cases = map[string]Case{}
+	}
+	m.cases[c.ID] = c
+	return nil
+}
+
+func (m *Memory) of(c Case) (signals []Signal) {
+	for _, id := range c.Signals {
+		signals = append(signals, m.signals[id])
+	}
+	return signals
+}
+
+// installed looks at the cases of a vigia that is running, and closes them.
+func installed(command string, args []string) error {
+	flags := flag.NewFlagSet(command, flag.ExitOnError)
+	table := flags.String("state", "", "the DynamoDB table of vigia: the output state_table of Terraform")
+	flags.Parse(args)
+	if *table == "" || (command == "case" && flags.NArg() != 1) || (command == "close" && flags.NArg() != 2) {
+		return fmt.Errorf("see vigia without arguments for how to use %s", command)
+	}
+	ctx := context.Background()
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return err
+	}
+	state := State{Client: dynamodb.NewFromConfig(cfg), Table: *table}
+	cases, err := state.Cases(ctx)
+	if err != nil {
+		return err
+	}
+	if command == "cases" {
+		slices.SortFunc(cases, func(a, b Case) int { return b.Score - a.Score })
+		for _, c := range cases {
+			if c.Status != "merged" {
+				fmt.Printf("%s  %-6s %4d  %s  %s\n", c.ID, c.Status, c.Score, c.Last.Format(time.DateOnly), c.Summary)
+			}
+		}
+		return nil
+	}
+	i := slices.IndexFunc(cases, func(c Case) bool { return c.ID == flags.Arg(0) })
+	if i < 0 {
+		return fmt.Errorf("there is no case %q", flags.Arg(0))
+	}
+	c := cases[i]
+	if c.Status == "merged" {
+		return fmt.Errorf("case %s is now a part of case %s", c.ID, c.Into)
+	}
+	if command == "close" {
+		c.Status, c.Reason = "closed", flags.Arg(1)
+		return state.SaveCase(ctx, c)
+	}
+	all, err := state.Signals(ctx, c.First, c.Last)
+	if err != nil {
+		return err
+	}
+	signals := slices.DeleteFunc(all, func(s Signal) bool { return !slices.Contains(c.Signals, s.ID) })
+	if len(signals) == 0 {
+		return fmt.Errorf("the signals of case %s are not kept any more", c.ID)
+	}
+	slices.SortFunc(signals, func(a, b Signal) int { return a.Time.Compare(b.Time) })
+	_, body := Story(c, signals, nil)
+	fmt.Print(body)
 	return nil
 }
 

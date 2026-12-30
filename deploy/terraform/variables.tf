@@ -29,13 +29,13 @@ variable "warehouse_buckets" {
 }
 
 variable "emails" {
-  description = "Addresses that get the findings and the alarms. AWS asks each one to confirm. For Slack or a pager, subscribe to the topic_arn output."
+  description = "Addresses that get the cases and the alarms. AWS asks each one to confirm. For Slack or a pager, subscribe to the topic_arn output."
   type        = set(string)
   default     = []
 }
 
 variable "every_minutes" {
-  description = "Minutes between runs. Athena charges for 10 MB at least per query, and only the rules with new logs query."
+  description = "Minutes between runs. Athena charges for 10 MB at least per query, and only the tables with new logs are read."
   type        = number
   default     = 60
   validation {
@@ -56,14 +56,30 @@ variable "disabled_rules" {
   default     = []
 }
 
+variable "mute" {
+  description = "What is known to be fine: a rule (or \"*\") and an identity, that can have * in it: [{ rule = \"access-key-created\", identity = \"arn:aws:iam::*:role/terraform\" }]."
+  type        = list(object({ rule = string, identity = string }))
+  default     = []
+  validation {
+    condition     = alltrue([for m in var.mute : can(regex("^([a-z0-9-]+|\\*)$", m.rule)) && can(regex("^\\S+$", m.identity))])
+    error_message = "Each rule is the name of a rule or *, and each identity is an ARN without spaces."
+  }
+}
+
+variable "reserve_concurrency" {
+  description = "Keep one execution of the account for vigia, so that two runs never overlap. Turn it off in accounts with a limit too low to reserve any."
+  type        = bool
+  default     = true
+}
+
 variable "max_gb_per_query" {
   description = "Athena stops a query that reads more than this. The rule fails and the alarm goes on."
   type        = number
   default     = 100
 }
 
-variable "protect_findings" {
-  description = "Do not let Terraform delete the table of findings."
+variable "protect_state" {
+  description = "Do not let Terraform delete the table with the cases."
   type        = bool
   default     = true
 }

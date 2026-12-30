@@ -29,7 +29,7 @@ locals {
 
 resource "aws_s3_bucket" "this" {
   bucket        = "${var.name_prefix}${local.account_id}-${var.region}"
-  force_destroy = true # Nothing in it is the only copy: the findings are in DynamoDB.
+  force_destroy = true # What is usual for each identity is learnt again from the tables. The cases are in DynamoDB.
 }
 
 resource "aws_s3_bucket_public_access_block" "this" {
@@ -75,16 +75,25 @@ resource "aws_athena_workgroup" "this" {
   }
 }
 
-# ---------------------------------------------------------------- findings, and what each rule has checked
+# ---------------------------------------------------------------- signals, cases, and what was already checked
 
 resource "aws_dynamodb_table" "this" {
-  name                        = "${var.name_prefix}findings"
+  name                        = "${var.name_prefix}state"
   billing_mode                = "PAY_PER_REQUEST"
-  hash_key                    = "id"
-  deletion_protection_enabled = var.protect_findings
+  hash_key                    = "pk"
+  range_key                   = "sk"
+  deletion_protection_enabled = var.protect_state
   attribute {
-    name = "id"
+    name = "pk"
     type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+  ttl {
+    attribute_name = "expires"
+    enabled        = true
   }
   point_in_time_recovery {
     enabled = true
@@ -93,13 +102,13 @@ resource "aws_dynamodb_table" "this" {
 
 # ---------------------------------------------------------------- who is told
 
-resource "aws_sns_topic" "findings" {
-  name = "${var.name_prefix}findings"
+resource "aws_sns_topic" "cases" {
+  name = "${var.name_prefix}cases"
 }
 
 resource "aws_sns_topic_subscription" "email" {
   for_each  = var.emails
-  topic_arn = aws_sns_topic.findings.arn
+  topic_arn = aws_sns_topic.cases.arn
   protocol  = "email"
   endpoint  = each.value
 }
@@ -158,14 +167,19 @@ data "aws_iam_policy_document" "lambda" {
     resources = ["${aws_s3_bucket.this.arn}/results/*"]
   }
   statement {
-    sid       = "Findings"
-    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+    sid       = "Usual"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.this.arn}/state/*"]
+  }
+  statement {
+    sid       = "State"
+    actions   = ["dynamodb:Query", "dynamodb:PutItem"]
     resources = [aws_dynamodb_table.this.arn]
   }
   statement {
     sid       = "Tell"
     actions   = ["sns:Publish"]
-    resources = [aws_sns_topic.findings.arn]
+    resources = [aws_sns_topic.cases.arn]
   }
   statement {
     sid       = "Log"
@@ -193,16 +207,19 @@ resource "aws_lambda_function" "this" {
   runtime          = "provided.al2023"
   handler          = "bootstrap"
   architectures    = ["arm64"]
-  memory_size      = 256
-  timeout          = 600
+  memory_size      = 512
+  timeout          = 900
+  # Two runs at the same time would tell the same case twice.
+  reserved_concurrent_executions = var.reserve_concurrency ? 1 : -1
   environment {
     variables = {
       VIGIA_TABLES         = join(",", [for source, table in var.tables : "${source}=${table}"])
       VIGIA_BUCKET         = aws_s3_bucket.this.id
       VIGIA_WORKGROUP      = aws_athena_workgroup.this.name
       VIGIA_STATE_TABLE    = aws_dynamodb_table.this.name
-      VIGIA_TOPIC_ARN      = aws_sns_topic.findings.arn
+      VIGIA_TOPIC_ARN      = aws_sns_topic.cases.arn
       VIGIA_DISABLED_RULES = join(",", var.disabled_rules)
+      VIGIA_MUTE           = join("\n", [for m in var.mute : "${m.rule}@${m.identity}"])
     }
   }
   depends_on = [aws_cloudwatch_log_group.this, aws_iam_role_policy.lambda]
@@ -256,8 +273,8 @@ resource "aws_cloudwatch_metric_alarm" "failed" {
   comparison_operator = "GreaterThanThreshold"
   threshold           = 0
   treat_missing_data  = "ignore"
-  alarm_actions       = [aws_sns_topic.findings.arn]
-  ok_actions          = [aws_sns_topic.findings.arn]
+  alarm_actions       = [aws_sns_topic.cases.arn]
+  ok_actions          = [aws_sns_topic.cases.arn]
 }
 
 resource "aws_cloudwatch_metric_alarm" "stopped" {
@@ -272,6 +289,6 @@ resource "aws_cloudwatch_metric_alarm" "stopped" {
   comparison_operator = "LessThanThreshold"
   threshold           = 1
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.findings.arn]
-  ok_actions          = [aws_sns_topic.findings.arn]
+  alarm_actions       = [aws_sns_topic.cases.arn]
+  ok_actions          = [aws_sns_topic.cases.arn]
 }

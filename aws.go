@@ -1,13 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"testing/fstest"
@@ -19,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 )
@@ -29,8 +31,8 @@ type Athena struct {
 	Workgroup string
 }
 
-// A rule with more findings than this says nothing useful, and would fill the table of findings.
-const maxRows = 5000
+// More rows than this do not fit in the memory of the function with everything else.
+const maxRows = 200_000
 
 func (a Athena) Query(ctx context.Context, sql string) ([]Row, error) {
 	start, err := a.Client.StartQueryExecution(ctx, &athena.StartQueryExecutionInput{
@@ -81,7 +83,7 @@ func (a Athena) Query(ctx context.Context, sql string) ([]Row, error) {
 			rows = append(rows, row)
 		}
 		if len(rows) > maxRows {
-			return nil, fmt.Errorf("more than %d findings: the rule is too wide", maxRows)
+			return nil, fmt.Errorf("more than %d rows: something is too wide", maxRows)
 		}
 	}
 	return rows, nil
@@ -117,139 +119,162 @@ func (a Athena) Days(ctx context.Context, table string) (map[string]int64, error
 	return days, nil
 }
 
-// Dynamo keeps what each rule has checked and the findings, in one table with the key `id`.
-type Dynamo struct {
+// State keeps everything that vigia knows. What it saw and the cases are in a DynamoDB table with the keys `pk`
+// and `sk`; what is usual is a file in its bucket. Only one run at a time writes them.
+type State struct {
 	Client *dynamodb.Client
 	Table  string
+	S3     *s3.Client
+	Bucket string
 }
+
+// Signals are needed for as long as a case waits. They stay a bit more, to look at.
+const keepSignals = 90 * 24 * time.Hour
 
 func text(s string) types.AttributeValue { return &types.AttributeValueMemberS{Value: s} }
 
-func getText(v types.AttributeValue) string {
-	s, _ := v.(*types.AttributeValueMemberS)
-	if s == nil {
-		return ""
-	}
-	return s.Value
-}
-
-func key(id string) map[string]types.AttributeValue {
-	return map[string]types.AttributeValue{"id": text(id)}
-}
-
-func (d Dynamo) Checked(ctx context.Context, rule string) (Checked, error) {
-	got, err := d.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.Table, Key: key("checked#" + rule), ConsistentRead: aws.Bool(true)})
+func (d State) put(ctx context.Context, pk, sk string, value any, expires time.Time) error {
+	data, err := json.Marshal(value)
 	if err != nil {
-		return Checked{}, err
+		return err
 	}
-	c := Checked{Version: getText(got.Item["version"]), Rows: map[string]int64{}}
-	if rows, ok := got.Item["rows"].(*types.AttributeValueMemberM); ok {
-		for day, v := range rows.Value {
-			n, _ := v.(*types.AttributeValueMemberN)
-			if n == nil {
-				return Checked{}, fmt.Errorf("checked#%s has a count that is not a number", rule)
+	item := map[string]types.AttributeValue{"pk": text(pk), "sk": text(sk), "data": text(string(data))}
+	if !expires.IsZero() {
+		item["expires"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(expires.Unix(), 10)}
+	}
+	_, err = d.Client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.Table, Item: item})
+	return err
+}
+
+// all calls each with the data of every item of a partition.
+func (d State) all(ctx context.Context, pk string, each func(data []byte) error) error {
+	pages := dynamodb.NewQueryPaginator(d.Client, &dynamodb.QueryInput{TableName: &d.Table, ConsistentRead: aws.Bool(true),
+		KeyConditionExpression:    aws.String("pk = :pk"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": text(pk)}})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		for _, item := range page.Items {
+			data, _ := item["data"].(*types.AttributeValueMemberS)
+			if data == nil {
+				return fmt.Errorf("an item of %s has no data", pk)
 			}
-			if c.Rows[day], err = strconv.ParseInt(n.Value, 10, 64); err != nil {
-				return Checked{}, err
+			if err := each([]byte(data.Value)); err != nil {
+				return err
 			}
 		}
 	}
-	return c, nil
+	return nil
 }
 
-func (d Dynamo) SaveChecked(ctx context.Context, rule string, c Checked) error {
-	rows := map[string]types.AttributeValue{}
-	for day, n := range c.Rows {
-		rows[day] = &types.AttributeValueMemberN{Value: strconv.FormatInt(n, 10)}
+func (d State) Checked(ctx context.Context, name string) (c Checked, err error) {
+	err = d.all(ctx, "checked#"+name, func(data []byte) error { return json.Unmarshal(data, &c) })
+	return c, err
+}
+
+func (d State) SaveChecked(ctx context.Context, name string, c Checked) error {
+	return d.put(ctx, "checked#"+name, "-", c, time.Time{})
+}
+
+const seenKey = "state/seen.json.gz"
+
+func (d State) Seen(ctx context.Context) (*Seen, error) {
+	got, err := d.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: &d.Bucket, Key: aws.String(seenKey)})
+	var none *s3types.NoSuchKey
+	if errors.As(err, &none) {
+		return &Seen{}, nil
 	}
-	item := key("checked#" + rule)
-	item["version"] = text(c.Version)
-	item["rows"] = &types.AttributeValueMemberM{Value: rows}
-	_, err := d.Client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.Table, Item: item})
+	if err != nil {
+		return nil, err
+	}
+	defer got.Body.Close()
+	z, err := gzip.NewReader(got.Body)
+	if err != nil {
+		return nil, err
+	}
+	seen := &Seen{}
+	return seen, json.NewDecoder(z).Decode(seen)
+}
+
+func (d State) SaveSeen(ctx context.Context, s *Seen) error {
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	if err := json.NewEncoder(z).Encode(s); err != nil {
+		return err
+	}
+	if err := z.Close(); err != nil {
+		return err
+	}
+	_, err := d.S3.PutObject(ctx, &s3.PutObjectInput{Bucket: &d.Bucket, Key: aws.String(seenKey), Body: bytes.NewReader(b.Bytes())})
 	return err
 }
 
-func (d Dynamo) Record(ctx context.Context, f Finding) (bool, error) {
-	row := map[string]types.AttributeValue{}
-	for name, value := range f.Row {
-		row[name] = text(value)
+func (d State) Signals(ctx context.Context, first, last time.Time) ([]Signal, error) {
+	var signals []Signal
+	for day := first; !day.After(last); day = day.AddDate(0, 0, 1) {
+		if err := d.all(ctx, "signals#"+day.Format(time.DateOnly), func(data []byte) error {
+			var s Signal
+			err := json.Unmarshal(data, &s)
+			signals = append(signals, s)
+			return err
+		}); err != nil {
+			return nil, err
+		}
 	}
-	item := key("finding#" + f.ID)
-	item["rule"] = text(f.Rule.ID)
-	item["title"] = text(f.Rule.Title)
-	item["severity"] = text(f.Rule.Severity)
-	item["found_at"] = text(f.Time.Format(time.RFC3339))
-	item["row"] = &types.AttributeValueMemberM{Value: row}
-	_, err := d.Client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.Table, Item: item,
-		ConditionExpression:                 aws.String("attribute_not_exists(id)"),
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld})
-	var exists *types.ConditionalCheckFailedException
-	if errors.As(err, &exists) {
-		// Already there. Not told yet if an earlier run stopped halfway.
-		_, told := exists.Item["notified_at"]
-		return !told, nil
-	}
-	return err == nil, err
+	return signals, nil
 }
 
-func (d Dynamo) Notified(ctx context.Context, f Finding) error {
-	_, err := d.Client.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.Table, Key: key("finding#" + f.ID),
-		UpdateExpression:          aws.String("SET notified_at = :t"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":t": text(f.Time.Format(time.RFC3339))}})
-	return err
+func (d State) SaveSignals(ctx context.Context, signals []Signal) error {
+	for _, s := range signals {
+		if err := d.put(ctx, "signals#"+s.Time.Format(time.DateOnly), s.ID, s, s.Time.Add(keepSignals)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// SNS sends one message per rule and run.
+func (d State) Cases(ctx context.Context) ([]Case, error) {
+	var cases []Case
+	err := d.all(ctx, "cases", func(data []byte) error {
+		var c Case
+		err := json.Unmarshal(data, &c)
+		cases = append(cases, c)
+		return err
+	})
+	return cases, err
+}
+
+func (d State) SaveCase(ctx context.Context, c Case) error {
+	return d.put(ctx, "cases", c.ID, c, c.Last.Add(keepSignals))
+}
+
+// SNS sends one message per case.
 type SNS struct {
 	Client *sns.Client
 	Topic  string
 }
 
-// Findings written out in a message. The others are in the table of findings.
-const inMessage = 10
+func (s SNS) Notify(ctx context.Context, c Case, subject, body string) error {
+	level, _, _ := strings.Cut(strings.TrimPrefix(subject, "["), "]")
+	// SNS takes up to 256 KB. A story is far from it, but its pieces come from the log.
+	body = strings.ToValidUTF8(body[:min(len(body), 200_000)], "")
+	_, err := s.Client.Publish(ctx, &sns.PublishInput{TopicArn: &s.Topic, Subject: aws.String(ascii(subject)), Message: &body,
+		// To subscribe to some cases only.
+		MessageAttributes: map[string]snstypes.MessageAttributeValue{
+			"severity": {DataType: aws.String("String"), StringValue: &level},
+			"score":    {DataType: aws.String("Number"), StringValue: aws.String(strconv.Itoa(c.Score))}}})
+	return err
+}
 
-func Message(rule Rule, findings []Finding) (subject, body string) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s\nSeverity: %s\nNew findings: %d\n", rule.Title, rule.Severity, len(findings))
-	for i, f := range findings {
-		if i == inMessage {
-			fmt.Fprintf(&b, "\nAnd %d more, in the table of findings.\n", len(findings)-inMessage)
-			break
-		}
-		b.WriteString("\n")
-		for _, name := range slices.Sorted(maps.Keys(f.Row)) {
-			value := []rune(f.Row[name])
-			if len(value) > 500 {
-				value = append(value[:500], '…')
-			}
-			fmt.Fprintf(&b, "  %s: %s\n", name, string(value))
-		}
-	}
-	if rule.Runbook != "" {
-		fmt.Fprintf(&b, "\nWhat to do: %s\n", rule.Runbook)
-	}
-	fmt.Fprintf(&b, "\nRule: %s\n", rule.ID)
-
-	// SNS takes up to 100 printable ASCII characters.
-	subject = strings.Map(func(r rune) rune {
+func ascii(text string) string {
+	return strings.Map(func(r rune) rune {
 		if r < ' ' || r > '~' {
 			return '?'
 		}
 		return r
-	}, fmt.Sprintf("[%s] %s (%d)", rule.Severity, rule.Title, len(findings)))
-	return subject[:min(len(subject), 99)], b.String()
-}
-
-func (s SNS) Notify(ctx context.Context, rule Rule, findings []Finding) error {
-	subject, body := Message(rule, findings)
-	attribute := func(v string) snstypes.MessageAttributeValue {
-		return snstypes.MessageAttributeValue{DataType: aws.String("String"), StringValue: &v}
-	}
-	_, err := s.Client.Publish(ctx, &sns.PublishInput{TopicArn: &s.Topic, Subject: &subject, Message: &body,
-		// To subscribe to some severities or rules only.
-		MessageAttributes: map[string]snstypes.MessageAttributeValue{
-			"severity": attribute(rule.Severity), "rule": attribute(rule.ID)}})
-	return err
+	}, text)
 }
 
 // S3Rules reads the .sql files under a prefix that ends with "/".
