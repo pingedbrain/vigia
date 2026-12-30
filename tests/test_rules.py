@@ -88,6 +88,8 @@ def trino(statements):
             at = row["mark"]
         else:
             out[at].append(row)
+    if r.returncode not in (0, 1):  # 1: a query failed, and it is in stderr.
+        sys.exit(f"the client of Trino stopped with {r.returncode} after {at + 1} of {len(statements)} queries: {r.stderr[-2000:]}")
     return out, "\n".join(x for x in r.stderr.splitlines() if not x.endswith((" row", " rows")))
 
 
@@ -107,7 +109,7 @@ def main():
         setup.append(f"CREATE TABLE {name} AS SELECT * FROM (VALUES {', '.join(rows)}) t({columns})")
 
     subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME, "--memory", "2g", "--network", "none", IMAGE],
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME, "--memory", "6g", "--network", "none", IMAGE],
                    check=True, capture_output=True)
     try:
         for _ in range(60):
