@@ -27,6 +27,8 @@ type Signal struct {
 	EventID  string    `json:"event_id,omitempty"`
 	Count    int       `json:"count"`
 	Failed   int       `json:"failed,omitempty"`
+	// Distinct: the count is of different things, like ten secrets. The ones of two signals do not add up.
+	Distinct bool `json:"distinct,omitempty"`
 
 	Actor   string   `json:"actor,omitempty"`
 	IP      string   `json:"ip,omitempty"`
@@ -45,6 +47,8 @@ type Signal struct {
 	// NewAction and NewIP: the first days that this identity does this, or that it comes from this address.
 	NewAction bool `json:"new_action,omitempty"`
 	NewIP     bool `json:"new_ip,omitempty"`
+	// Roams: the identity comes from so many addresses that they say nothing. Its signals of a day are one.
+	Roams bool `json:"roams,omitempty"`
 	// Path is how the identity got its credentials, from the last step to the first.
 	Path []Hop `json:"path,omitempty"`
 }
@@ -88,7 +92,7 @@ func parseTime(text string) (time.Time, error) {
 // NewSignal reads a row of a rule. The columns that vigia knows go to their fields, and a column that it does
 // not know is shown with the targets.
 func NewSignal(r Rule, row Row) (Signal, error) {
-	s := Signal{Rule: r.ID, Title: r.Title, Severity: r.Severity, Tactic: r.Tactic, Runbook: r.Runbook, Source: r.Source, Count: 1,
+	s := Signal{Rule: r.ID, Title: r.Title, Severity: r.Severity, Tactic: r.Tactic, Runbook: r.Runbook, Source: r.Source, Count: 1, Distinct: !r.IsCondition(),
 		Actor: row["actor"], IP: row["ip"], Account: row["account"], Machine: row["machine"], Agent: row["agent"], EventID: row["event_id"]}
 	fail := func(name string, err error) (Signal, error) {
 		return Signal{}, fmt.Errorf("rule %s: column %s: %w", r.ID, name, err)
@@ -227,6 +231,7 @@ func (s *Seen) Compare(sig *Signal) {
 	if a == nil {
 		a = &SeenActor{}
 	}
+	sig.Roams = a.Roams
 	for _, action := range sig.Actions {
 		sig.NewAction = sig.NewAction || isNew(a.Actions[action], sig.Time)
 	}
@@ -253,4 +258,58 @@ func (s *Seen) ipActors(ip string) (n int) {
 		}
 	}
 	return n
+}
+
+// joinRoaming makes one signal of the ones that only differ in the address, for identities that come from many:
+// functions, containers and pipelines, that get another one each time.
+func joinRoaming(signals []Signal) []Signal {
+	at := map[string]int{}
+	var out []Signal
+	for _, s := range signals {
+		if !s.Roams || s.IP == "" {
+			out = append(out, s)
+			continue
+		}
+		s.ID = hash(s.Rule, map[string]string{"actor": s.Actor, "account": s.Account, "machine": s.Machine, "day": s.Time.Format(time.DateOnly)})
+		s.IP = ""
+		i, ok := at[s.ID]
+		if !ok {
+			at[s.ID] = len(out)
+			out = append(out, s)
+			continue
+		}
+		out[i] = join(out[i], s)
+	}
+	return out
+}
+
+// join adds up two signals of the same rule and identity.
+func join(a, b Signal) Signal {
+	if b.Time.Before(a.Time) {
+		a.Time, a.EventID = b.Time, b.EventID
+	}
+	if b.Last.After(a.Last) {
+		a.Last = b.Last
+	}
+	if a.Distinct {
+		a.Count, a.Failed = max(a.Count, b.Count), max(a.Failed, b.Failed)
+	} else {
+		a.Count, a.Failed = a.Count+b.Count, a.Failed+b.Failed
+	}
+	a.TargetCount = max(a.TargetCount, b.TargetCount)
+	a.NewAction = a.NewAction || b.NewAction
+	a.NewIP = a.NewIP || b.NewIP
+	for _, l := range []struct {
+		to   *[]string
+		from []string
+	}{{&a.Actions, b.Actions}, {&a.Regions, b.Regions}, {&a.Keys, b.Keys}, {&a.Targets, b.Targets}, {&a.Made, b.Made}} {
+		both := slices.Clone(*l.to)
+		for _, v := range l.from {
+			if !slices.Contains(both, v) && len(both) < 20 {
+				both = append(both, v)
+			}
+		}
+		*l.to = both
+	}
+	return a
 }

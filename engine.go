@@ -174,7 +174,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		kept = append(kept, s)
 	}
-	signals = kept
+	signals = joinRoaming(kept)
 	if err := e.follow(ctx, signals, days["cloudtrail"]); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("where the credentials came from: %w", err))...)
 	}

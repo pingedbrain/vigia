@@ -16,12 +16,14 @@ DAY = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)
 NOON = DAY.strftime("%Y-%m-%d 12:00:00")
 CLOUDTRAIL = list(events.CASES)
 
+DETAILS = """'{"instanceDetails": {"instanceId": "i-1"}}', '{}'"""
+
 # source -> (columns, rows). Only the columns that the rules use.
 TABLES = {
     "guardduty": ("id, event_time, type, title, account_id, aws_region, severity, resource, service", [
-        f"('bad', timestamp '{NOON}', 'T', 'old title', '1', 'r', 5e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')",
-        f"('bad', timestamp '{NOON}' + interval '1' hour, 'T', 'new title', '1', 'r', 8e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')",
-        f"('mild', timestamp '{NOON}', 'T', 't', '1', 'r', 5e0, '{{"instanceDetails": {{"instanceId": "i-1"}}}}', '{{}}')"]),
+        f"('bad', timestamp '{NOON}', 'T', 'old title', '1', 'r', 5e0, {DETAILS})",
+        f"('bad', timestamp '{NOON}' + interval '1' hour, 'T', 'new title', '1', 'r', 8e0, {DETAILS})",
+        f"('mild', timestamp '{NOON}', 'T', 't', '1', 'r', 5e0, {DETAILS})"]),
     "dns": ("event_time, instance_id, srcaddr, account_id, vpc_id, query_name, rcode, firewall_rule_action", [
         f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",
         f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",

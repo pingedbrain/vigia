@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -168,6 +169,22 @@ func TestAnOfficeDoesNotTiePeopleTogether(t *testing.T) {
 	f.found = []Row{found("a", "ana", "198.51.100.1", "2026-12-30 10:00:00"), found("b", "bob", "198.51.100.1", "2026-12-30 11:00:00")}
 	run(t, e)
 	if got := open(f); len(got) != 2 || len(f.told) != 0 {
+		t.Fatal(got)
+	}
+}
+
+// Functions and pipelines get another address each time, and one that somebody else had before.
+func TestAddressesOfWhoRoamsTieNothing(t *testing.T) {
+	e, f := setup(rule("a", "high", "discovery"), rule("b", "high", "execution"))
+	for i := range 25 {
+		for _, who := range []string{"fn1", "fn2"} {
+			f.usual = append(f.usual, Row{"actor": who, "kind": "ip", "value": fmt.Sprintf("203.0.113.%d", i), "time": "2026-12-30 00:00:00"})
+		}
+		f.found = append(f.found, found("a", "fn1", fmt.Sprintf("203.0.113.%d", i), "2026-12-30 10:00:00"))
+	}
+	f.found = append(f.found, found("b", "fn2", "203.0.113.5", "2026-12-30 11:00:00"))
+	run(t, e)
+	if got := open(f); len(got) != 2 || len(f.signals) != 2 || f.signals[got[0].Signals[0]].Count+f.signals[got[1].Signals[0]].Count != 26 {
 		t.Fatal(got)
 	}
 }
