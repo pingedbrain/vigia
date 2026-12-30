@@ -109,8 +109,10 @@ def main():
     queries = [query(rule, source, day, day) for rule, source in rules.items()]
     attacks = {f.stem.removeprefix("aws."): json.loads(f.read_text()) for f in sorted((pathlib.Path(__file__).parent / "stratus").glob("*.json"))}
     records = [e for log in attacks.values() for e in log]
-    days = sorted(e["eventTime"][:10] for e in records)
-    on_attacks = [query(rule, "stratus", days[0], days[-1]) for rule in CLOUDTRAIL]
+    # By year: vigia test takes 366 days at most.
+    years = sorted({e["eventTime"][:4] for e in records})
+    checks = [(rule, year) for year in years for rule in CLOUDTRAIL]
+    on_attacks = [query(rule, "stratus", f"{year}-01-01", f"{year}-12-31") for rule, year in checks]
     setup = cloudtrail(list(events.records(DAY.replace(hour=12, minute=0, second=0))))
     setup += cloudtrail(records, "stratus")
     for name, (columns, rows) in TABLES.items():
@@ -135,7 +137,7 @@ def main():
         failed |= not ok
         print("ok  " if ok else "FAIL", rule, len(got), "" if ok else f"found {found}, not {want}")
     signals = {}
-    for rule, got in zip(CLOUDTRAIL, out[len(setup) + len(queries):]):
+    for (rule, _), got in zip(checks, out[len(setup) + len(queries):]):
         for row in got:
             signals.setdefault(row["event_id"], set()).add(rule)
     seen = 0
