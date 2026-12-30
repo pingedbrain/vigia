@@ -65,5 +65,10 @@ not exist: floe makes it with the first log that arrives.
 
 - **Not real time.** A finding takes what AWS takes to deliver the log, plus up to an hour (`every_minutes`).
 - A log that arrives more than 7 days late, or that `floe backfill` loads, is not checked. Use `vigia test` for those.
+- **Athena charges for 10 MB at least per query.** With all the rules and a run every hour that is about USD 0.60 a month,
+  calculated and not measured. Big tables cost more: while logs keep coming, every run reads the whole day again, though
+  only the columns that the rule uses.
+- **Tried in AWS on 30 Dec 2026** for an hour, with real DNS and WAF logs and made-up CloudTrail events: each finding was
+  told once, one that arrived three days late included. It has not run for days, nor with big tables.
 - It does not keep cases, group alerts or answer to them.
 - A rule that finds more than 5,000 things fails: it is too wide.
