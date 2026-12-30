@@ -3,7 +3,7 @@
 Detection rules in SQL over the tables that [floe](https://github.com/pingedbrain/floe) keeps in Iceberg. Each finding is
 told once, by SNS, from your own AWS account.
 
-**Not released yet.** The name can change.
+> **Pre-release (0.1.0).** It ran in AWS for an hour, not for days. Read the [limits](#limits) before you depend on it.
 
 - **A rule is a SQL query.** Every row it returns is a finding. It can count over an hour or a day.
 - **Logs that arrive late are not missed.** Every run looks at which days of the table have new rows, up to 7 days back,
@@ -49,12 +49,18 @@ You need the tables of floe 0.5 or later, partitioned by day, which is the defau
 tables            = { cloudtrail = "floe.cloudtrail", guardduty = "floe_guardduty.guardduty" }
 warehouse_buckets = ["<warehouse_bucket output of each floe stack>"]
 emails            = ["you@example.com"]
-rules_dir         = "./my-rules"
+rules_dir         = "./my-rules" # optional
+lambda_zip_path   = "vigia-v0.1.0-lambda-arm64.zip"
 ```
 
 ```bash
-make zip && cd deploy/terraform && terraform init && terraform apply
+git clone --branch v0.1.0 https://github.com/pingedbrain/vigia
+cd vigia/deploy/terraform
+gh release download v0.1.0 -R pingedbrain/vigia -p '*lambda-arm64.zip'
+terraform init && terraform apply
 ```
+
+`make zip` builds the same zip, and `go install github.com/pingedbrain/vigia@v0.1.0` the command.
 
 The first run checks the last 7 days, and tells what it finds in them. Each rule sends one message per run.
 
@@ -72,3 +78,5 @@ not exist: floe makes it with the first log that arrives.
   told once, one that arrived three days late included. It has not run for days, nor with big tables.
 - It does not keep cases, group alerts or answer to them.
 - A rule that finds more than 5,000 things fails: it is too wide.
+
+Apache-2.0.

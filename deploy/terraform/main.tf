@@ -55,7 +55,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
 }
 
 resource "aws_s3_object" "rule" {
-  for_each = var.rules_dir == null ? [] : fileset(var.rules_dir, "*.sql")
+  for_each = var.rules_dir == null ? toset([]) : fileset(var.rules_dir, "*.sql")
   bucket   = aws_s3_bucket.this.id
   key      = "rules/${each.value}"
   source   = "${var.rules_dir}/${each.value}"

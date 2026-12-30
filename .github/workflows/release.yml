@@ -1,0 +1,32 @@
+name: release
+
+# A v* tag makes a draft prerelease with the zip of the Lambda. Publishing it is manual.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  zip:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod, cache: false }
+      - run: make zip
+      - run: |
+          set -euo pipefail
+          mv vigia-lambda-arm64.zip "vigia-$TAG-lambda-arm64.zip"
+          sha256sum "vigia-$TAG-lambda-arm64.zip" > SHA256SUMS
+          gh release create "$TAG" --draft --prerelease --verify-tag --title "$TAG" --notes "" *.zip SHA256SUMS
