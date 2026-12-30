@@ -1,9 +1,11 @@
-"""Runs every rule in a local Trino, the engine behind Athena v3, against made-up logs. Needs Docker and Go, no AWS.
+"""Runs every rule in a local Trino, the engine behind Athena v3, against made-up logs, and the ones of CloudTrail
+against the records of the attacks in tests/stratus too: each attack must give a signal. Needs Docker and Go, no AWS.
 
 python3 tests/test_rules.py
 """
 import datetime as dt
 import json
+import pathlib
 import subprocess
 import sys
 import time
@@ -51,10 +53,10 @@ def scalar(path):
     return f"json_extract_scalar(j, '$.{path}')"
 
 
-def cloudtrail(rows):
+def cloudtrail(rows, table="cloudtrail"):
     """In pieces: Trino takes a million characters per query."""
     selects = [select(rows[i:i + 500]) for i in range(0, len(rows), 500)]
-    return ["CREATE TABLE cloudtrail AS " + selects[0], *("INSERT INTO cloudtrail " + s for s in selects[1:])]
+    return [f"CREATE TABLE {table} AS " + selects[0], *(f"INSERT INTO {table} " + s for s in selects[1:])]
 
 
 def select(rows):
@@ -99,12 +101,18 @@ def main():
     assert set(rules) == set(CLOUDTRAIL) | set(EXPECTED), "a rule without a test"
     day = DAY.strftime("%Y-%m-%d")
     subprocess.run(["go", "build", "-o", "/tmp/vigia-under-test", "."], check=True)
-    queries = []
-    for rule, source in rules.items():
-        got = subprocess.run(["/tmp/vigia-under-test", "test", "--print", "--table", f"default.{source}", "--from", day, "--to", day, rule],
-                             check=True, capture_output=True, text=True)
-        queries.append(got.stdout)
+
+    def query(rule, table, start, end):
+        return subprocess.run(["/tmp/vigia-under-test", "test", "--print", "--table", f"default.{table}", "--from", start, "--to", end, rule],
+                              check=True, capture_output=True, text=True).stdout
+
+    queries = [query(rule, source, day, day) for rule, source in rules.items()]
+    attacks = {f.stem.removeprefix("aws."): json.loads(f.read_text()) for f in sorted((pathlib.Path(__file__).parent / "stratus").glob("*.json"))}
+    records = [e for log in attacks.values() for e in log]
+    days = sorted(e["eventTime"][:10] for e in records)
+    on_attacks = [query(rule, "stratus", days[0], days[-1]) for rule in CLOUDTRAIL]
     setup = cloudtrail(list(events.records(DAY.replace(hour=12, minute=0, second=0))))
+    setup += cloudtrail(records, "stratus")
     for name, (columns, rows) in TABLES.items():
         setup.append(f"CREATE TABLE {name} AS SELECT * FROM (VALUES {', '.join(rows)}) t({columns})")
 
@@ -116,7 +124,7 @@ def main():
             if trino(["SELECT 1"])[0][0]:
                 break
             time.sleep(2)
-        out, err = trino(setup + queries)
+        out, err = trino(setup + queries + on_attacks)
     finally:
         subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
     failed = " failed: " in err
@@ -126,6 +134,17 @@ def main():
         ok = sorted(found) == sorted(want)
         failed |= not ok
         print("ok  " if ok else "FAIL", rule, len(got), "" if ok else f"found {found}, not {want}")
+    signals = {}
+    for rule, got in zip(CLOUDTRAIL, out[len(setup) + len(queries):]):
+        for row in got:
+            signals.setdefault(row["event_id"], set()).add(rule)
+    seen = 0
+    for name, log in attacks.items():
+        by = sorted(set().union(*(signals.get(e["eventID"], set()) for e in log)))
+        seen += bool(by)
+        print("ok  " if by else "FAIL", "attack", name, by)
+    print(f"{seen} of {len(attacks)} attacks seen")
+    failed |= seen < len(attacks)
     if failed:
         print(err)
     sys.exit(failed)
