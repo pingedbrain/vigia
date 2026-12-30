@@ -84,7 +84,7 @@ def trino(statements):
     for line in r.stdout.splitlines():
         row = json.loads(line)
         out.append([]) if "mark" in row else out[-1].append(row)
-    return out, "\n".join(x for x in r.stderr.splitlines() if " failed: " in x or x.startswith("line "))
+    return out, "\n".join(x for x in r.stderr.splitlines() if x.strip() and "WARNING" not in x and "org.jline" not in x)
 
 
 def main():
