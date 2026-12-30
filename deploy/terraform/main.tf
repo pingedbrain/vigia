@@ -208,9 +208,8 @@ resource "aws_lambda_function" "this" {
   handler          = "bootstrap"
   architectures    = ["arm64"]
   memory_size      = 512
-  timeout          = 900
-  # Two runs at the same time would tell the same case twice.
-  reserved_concurrent_executions = var.reserve_concurrency ? 1 : -1
+  # Shorter than the time between runs: two at once would tell the same case twice.
+  timeout = min(900, var.every_minutes * 60 - 10)
   environment {
     variables = {
       VIGIA_TABLES         = join(",", [for source, table in var.tables : "${source}=${table}"])

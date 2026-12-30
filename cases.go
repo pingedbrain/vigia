@@ -76,7 +76,8 @@ func links(s Signal, freshIP func(string) bool) []string {
 			add("key", m)
 		}
 	}
-	if ip := publicIP(s.IP); ip != "" && freshIP(ip) {
+	// The addresses of the clouds go from one customer to the next: one that roams does not own them.
+	if ip := publicIP(s.IP); ip != "" && !s.Roams && freshIP(ip) {
 		add("ip", ip)
 	}
 	return names
@@ -258,8 +259,13 @@ func clean(text string) string {
 	return text
 }
 
-// short takes the account out of an ARN: "user/ana", "role/app", "assumed role".
+var ssoRole = regexp.MustCompile(`/AWSReservedSSO_(.+)_[0-9a-f]{16}/(.+)$`)
+
+// short is the name of an identity for people: "user/ana", "role/app", "ana@example.com (AdministratorAccess)".
 func short(arn string) string {
+	if m := ssoRole.FindStringSubmatch(arn); m != nil {
+		return clean(m[2] + " (" + m[1] + ")")
+	}
 	parts := strings.SplitN(arn, ":", 6)
 	if len(parts) == 6 && parts[0] == "arn" {
 		return clean(parts[5])
@@ -338,10 +344,22 @@ func Story(c Case, signals []Signal, around []Around) (subject, body string) {
 		}
 	}
 
+	// The same thing by the same identity from the same address, day after day, is one step.
+	var steps []Signal
+	at := map[[3]string]int{}
+	for _, s := range signals {
+		k := [3]string{s.Rule, s.Actor, s.IP}
+		if i, ok := at[k]; ok {
+			steps[i] = join(steps[i], s)
+		} else {
+			at[k] = len(steps)
+			steps = append(steps, s)
+		}
+	}
 	line("\nWHAT HAPPENED")
-	for i, s := range signals {
+	for i, s := range steps {
 		if i == maxLines {
-			line("  and %d more steps", len(signals)-maxLines)
+			line("  and %d more steps", len(steps)-maxLines)
 			break
 		}
 		text := fmt.Sprintf("  %s  %s: %s.", s.Time.Format("2006-01-02 15:04:05"), s.Tactic, s.Title)
@@ -375,6 +393,9 @@ func Story(c Case, signals []Signal, around []Around) (subject, body string) {
 		case s.Routine():
 			text += ". Usual for this identity"
 		}
+		if day := s.Last.Format(time.DateOnly); day != s.Time.Format(time.DateOnly) {
+			text += ". Again until " + day
+		}
 		if s.EventID != "" {
 			text += " [event " + clean(s.EventID) + "]"
 		}
@@ -401,10 +422,10 @@ func Story(c Case, signals []Signal, around []Around) (subject, body string) {
 	do := func(format string, a ...any) { step++; line("  %d. "+format, append([]any{step}, a...)...) }
 	made := distinct(slices.DeleteFunc(slices.Clone(signals), Signal.Routine), func(s Signal) []string { return s.Made })
 	used := distinct(slices.DeleteFunc(slices.Clone(signals), Signal.Routine), func(s Signal) []string { return s.Keys })
-	var steps int
-	for _, key := range append(slices.Clone(used), made...) {
-		if keyID.MatchString(key) && steps < 10 {
-			steps++
+	actions := 0
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(slices.Concat(used, made)))) {
+		if keyID.MatchString(key) && actions < 10 {
+			actions++
 			owner := ""
 			for _, s := range signals {
 				if m := userARN.FindStringSubmatch(s.Actor); m != nil && slices.Contains(s.Keys, key) {
@@ -415,8 +436,8 @@ func Story(c Case, signals []Signal, around []Around) (subject, body string) {
 		}
 	}
 	for _, actor := range distinct(signals, func(s Signal) []string { return []string{s.Actor} }) {
-		if m := roleARN.FindStringSubmatch(actor); m != nil && steps < 20 {
-			steps++
+		if m := roleARN.FindStringSubmatch(actor); m != nil && actions < 20 {
+			actions++
 			do("Revoke the sessions of %s (IAM console, Revoke sessions): turning off a key does not end them", short(actor))
 		}
 	}

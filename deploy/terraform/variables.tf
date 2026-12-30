@@ -66,12 +66,6 @@ variable "mute" {
   }
 }
 
-variable "reserve_concurrency" {
-  description = "Keep one execution of the account for vigia, so that two runs never overlap. Turn it off in accounts with a limit too low to reserve any."
-  type        = bool
-  default     = true
-}
-
 variable "max_gb_per_query" {
   description = "Athena stops a query that reads more than this. The rule fails and the alarm goes on."
   type        = number

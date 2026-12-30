@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -172,6 +173,22 @@ func TestAnOfficeDoesNotTiePeopleTogether(t *testing.T) {
 	}
 }
 
+// Functions and pipelines get another address each time, and one that somebody else had before.
+func TestAddressesOfWhoRoamsTieNothing(t *testing.T) {
+	e, f := setup(rule("a", "high", "discovery"), rule("b", "high", "execution"))
+	for i := range 25 {
+		for _, who := range []string{"fn1", "fn2"} {
+			f.usual = append(f.usual, Row{"actor": who, "kind": "ip", "value": fmt.Sprintf("203.0.113.%d", i), "time": "2026-12-30 00:00:00"})
+		}
+		f.found = append(f.found, found("a", "fn1", fmt.Sprintf("203.0.113.%d", i), "2026-12-30 10:00:00"))
+	}
+	f.found = append(f.found, found("b", "fn2", "203.0.113.5", "2026-12-30 11:00:00"))
+	run(t, e)
+	if got := open(f); len(got) != 2 || len(f.signals) != 2 || f.signals[got[0].Signals[0]].Count+f.signals[got[1].Signals[0]].Count != 26 {
+		t.Fatal(got)
+	}
+}
+
 func TestWhatIsUsualIsWorthLittleAndTiesNothing(t *testing.T) {
 	first := rule("c", "medium", "credential-access")
 	first.FirstTime = true
@@ -207,7 +224,7 @@ func TestARoleIsFollowedToWhoeverAskedForIt(t *testing.T) {
 	const one, two = "ASIA1111111111111111", "ASIA2222222222222222"
 	e, f := setup(rule("a", "high", "persistence"), rule("b", "high", "impact"))
 	f.found = []Row{found("a", "arn:aws:iam::111111111111:user/ana", "", "2026-12-29 09:00:00", "keys", `["AKIA0000000000000000"]`),
-		found("b", "arn:aws:iam::222222222222:role/far", "", "2026-12-30 10:00:00", "keys", `["`+two+`"]`)}
+		found("b", "arn:aws:iam::222222222222:role/far", "", "2026-12-30 10:00:00", "keys", `["`+two+`"]`, "made", `["AKIA0000000000000000"]`)}
 	f.issued = []Row{
 		// The other account only knows that somebody from the first one asked.
 		{"issued": two, "actor": "account 1", "event": "AssumeRole", "event_id": "e0", "time": "2026-12-30 09:30:00"},
@@ -216,6 +233,9 @@ func TestARoleIsFollowedToWhoeverAskedForIt(t *testing.T) {
 	run(t, e)
 	if got := open(f); len(got) != 1 || len(f.told) != 1 {
 		t.Fatal(got)
+	}
+	if strings.Count(f.told[0], "Turn off the key") != 1 {
+		t.Error("the same key twice")
 	}
 	for _, want := range []string{"AssumeRole by role/near (event e2); AssumeRole by user/ana (event e1)", "Turn off the key AKIA0000000000000000",
 		"--user-name ana", "Revoke the sessions of role/far"} {
