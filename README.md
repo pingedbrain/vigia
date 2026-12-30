@@ -58,6 +58,9 @@ make zip && cd deploy/terraform && terraform init && terraform apply
 
 The first run checks the last 7 days, and tells what it finds in them. Each rule sends one message per run.
 
+Two alarms are normal at the start. `stopped` goes on until the first run. `failed` stays on while one of the `tables` does
+not exist: floe makes it with the first log that arrives.
+
 ## Limits
 
 - **Not real time.** A finding takes what AWS takes to deliver the log, plus up to an hour (`every_minutes`).
