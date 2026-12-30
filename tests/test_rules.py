@@ -1,0 +1,117 @@
+"""Runs every rule in a local Trino, the engine behind Athena v3, against made-up logs. Needs Docker and Go, no AWS.
+
+python3 tests/test_rules.py
+"""
+import datetime as dt
+import json
+import subprocess
+import sys
+import time
+
+import events
+
+IMAGE = "trinodb/trino:476"
+NAME = "vigia-rules-test"
+DAY = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)
+NOON = DAY.strftime("%Y-%m-%d 12:00:00")
+CLOUDTRAIL = list(events.CASES)
+
+# source -> (columns, rows). Only the columns that the rules use.
+TABLES = {
+    "guardduty": ("id, event_time, type, title, account_id, aws_region, severity", [
+        f"('bad', timestamp '{NOON}', 'T', 'old title', '1', 'r', 5e0)",
+        f"('bad', timestamp '{NOON}' + interval '1' hour, 'T', 'new title', '1', 'r', 8e0)",
+        f"('mild', timestamp '{NOON}', 'T', 't', '1', 'r', 5e0)"]),
+    "dns": ("event_time, instance_id, srcaddr, account_id, vpc_id, query_name, rcode, firewall_rule_action", [
+        f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",
+        f"(timestamp '{NOON}', 'i-blocked', '10.0.0.1', '1', 'v', 'bad.example.', 'NXDOMAIN', 'BLOCK')",
+        *(f"(timestamp '{NOON}', 'i-loud', '10.0.0.2', '1', 'v', 'n{i}.example.', 'NXDOMAIN', NULL)" for i in range(200)),
+        # One name many times is not many names.
+        *(f"(timestamp '{NOON}', 'i-quiet', '10.0.0.3', '1', 'v', 'n{i % 199}.example.', 'NXDOMAIN', NULL)" for i in range(300))]),
+    "s3access": ("event_time, bucket, remote_ip, requester, operation, http_status", [
+        f"(timestamp '{NOON}', 'open', '192.0.2.1', NULL, 'REST.PUT.OBJECT', 200)",
+        f"(timestamp '{NOON}', 'open', '192.0.2.1', NULL, 'REST.GET.OBJECT', 200)",
+        f"(timestamp '{NOON}', 'closed', '192.0.2.1', NULL, 'REST.PUT.OBJECT', 403)",
+        f"(timestamp '{NOON}', 'mine', '192.0.2.1', 'arn', 'REST.PUT.OBJECT', 200)",
+        f"(timestamp '{NOON}', 'expired', NULL, NULL, 'REST.DELETE.OBJECT', 204)"]),
+}
+# rule -> (column, what it must return)
+EXPECTED = {
+    "guardduty-finding": ("title", ["new title"]),
+    "dns-firewall-match": ("machine", ["i-blocked"]),
+    "dns-unknown-names": ("machine", ["i-loud"]),
+    "s3-anonymous-write": ("bucket", ["open"]),
+}
+
+
+def scalar(path):
+    return f"json_extract_scalar(j, '$.{path}')"
+
+
+def cloudtrail(rows):
+    values = ",\n".join("(json '" + json.dumps(r).replace("'", "''") + "')" for r in rows)
+    return f"""CREATE TABLE cloudtrail AS SELECT {scalar('eventID')} AS event_id,
+  cast(from_iso8601_timestamp({scalar('eventTime')}) AT TIME ZONE 'UTC' AS timestamp(6)) AS event_time,
+  {scalar('eventSource')} AS event_source, {scalar('eventName')} AS event_name, {scalar('awsRegion')} AS aws_region,
+  {scalar('sourceIPAddress')} AS source_ip_address, {scalar('errorCode')} AS error_code, {scalar('eventType')} AS event_type,
+  {scalar('recipientAccountId')} AS recipient_account_id,
+  json_format(nullif(json_extract(j, '$.requestParameters'), json 'null')) AS request_parameters,
+  json_format(nullif(json_extract(j, '$.responseElements'), json 'null')) AS response_elements,
+  json_format(json_extract(j, '$.additionalEventData')) AS additional_event_data,
+  cast(row({scalar('userIdentity.type')}, {scalar('userIdentity.principalId')}, {scalar('userIdentity.arn')},
+    {scalar('userIdentity.invokedBy')}, row(row({scalar('userIdentity.sessionContext.sessionIssuer.arn')})))
+    AS row(type varchar, principal_id varchar, arn varchar, invoked_by varchar,
+           session_context row(session_issuer row(arn varchar)))) AS user_identity
+FROM (VALUES {values}) t(j)"""
+
+
+def trino(statements):
+    """Runs the statements and returns the rows of each one."""
+    script = "".join(f"SELECT {i} AS mark;\n{s};\n" for i, s in enumerate(statements))
+    r = subprocess.run(["docker", "exec", "-i", NAME, "sh", "-c", "cat > /tmp/q.sql && trino --catalog memory --schema default "
+                        "--output-format JSON --ignore-errors -f /tmp/q.sql"], input=script, text=True, capture_output=True)
+    out = []
+    for line in r.stdout.splitlines():
+        row = json.loads(line)
+        out.append([]) if "mark" in row else out[-1].append(row)
+    return out, "\n".join(x for x in r.stderr.splitlines() if " failed: " in x or x.startswith("line "))
+
+
+def main():
+    listed = subprocess.run(["go", "run", ".", "rules"], check=True, capture_output=True, text=True).stdout
+    rules = {line.split()[0]: line.split()[2] for line in listed.splitlines()}
+    assert set(rules) == set(CLOUDTRAIL) | set(EXPECTED), "a rule without a test"
+    day = DAY.strftime("%Y-%m-%d")
+    queries = []
+    for rule, source in rules.items():
+        got = subprocess.run(["go", "run", ".", "test", "--print", "--table", f"default.{source}", "--from", day, "--to", day, rule],
+                             check=True, capture_output=True, text=True)
+        queries.append(got.stdout)
+    setup = [cloudtrail(events.records(DAY.replace(hour=12, minute=0, second=0)))]
+    for name, (columns, rows) in TABLES.items():
+        setup.append(f"CREATE TABLE {name} AS SELECT * FROM (VALUES {', '.join(rows)}) t({columns})")
+
+    subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME, "--memory", "2g", "--network", "none", IMAGE],
+                   check=True, capture_output=True)
+    try:
+        for _ in range(60):
+            if trino(["SELECT 1"])[0]:
+                break
+            time.sleep(2)
+        out, err = trino(setup + queries)
+    finally:
+        subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
+    failed = bool(err)
+    if err:
+        print(err)
+    for rule, got in zip(rules, out[len(setup):]):
+        column, want = EXPECTED.get(rule) or events.expected(rule)
+        found = [row[column] for row in got]
+        ok = sorted(found) == sorted(want)
+        failed |= not ok
+        print("ok  " if ok else "FAIL", rule, len(got), "" if ok else f"found {found}, not {want}")
+    sys.exit(failed)
+
+
+main()
